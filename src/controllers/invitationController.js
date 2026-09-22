@@ -511,7 +511,20 @@ class InvitationController {
   async getDefaultMusic(req, res, next) {
     try {
       const db = require('../config/database');
-      const [rows] = await db.execute('SELECT * FROM default_music ORDER BY id ASC');
+      const { category, type } = req.query;
+      const targetCategory = category || type;
+
+      let sql = 'SELECT * FROM default_music';
+      const params = [];
+
+      if (targetCategory && targetCategory !== 'all') {
+        sql += ' WHERE category = ?';
+        params.push(targetCategory);
+      }
+
+      sql += ' ORDER BY id ASC';
+
+      const [rows] = await db.execute(sql, params);
       successResponse(res, {
         message: 'Daftar lagu default berhasil diambil',
         data: rows
@@ -523,11 +536,13 @@ class InvitationController {
 
   async addDefaultMusic(req, res, next) {
     try {
-      const { title: bodyTitle, artist } = req.body;
+      const { title: bodyTitle, artist, category, type } = req.body;
 
       if (!req.file) {
         return errorResponse(res, 'File musik harus diunggah.', 400);
       }
+
+      const musicCategory = category || type || 'wedding';
 
       const path = require('path');
       const musicUrl = `/uploads/music/${req.file.filename}`;
@@ -536,8 +551,8 @@ class InvitationController {
 
       const db = require('../config/database');
       const [result] = await db.execute(
-        'INSERT INTO default_music (title, artist, url) VALUES (?, ?, ?)',
-        [title, artist || null, musicUrl]
+        'INSERT INTO default_music (title, artist, category, url) VALUES (?, ?, ?, ?)',
+        [title, artist || null, musicCategory, musicUrl]
       );
 
       successResponse(res, {
@@ -546,6 +561,7 @@ class InvitationController {
           id: result.insertId,
           title,
           artist: artist || null,
+          category: musicCategory,
           url: musicUrl
         }
       }, 201);
