@@ -98,13 +98,55 @@ class InvitationModel {
     return rows;
   }
 
+  static async touchUpdatedAt(weddingId) {
+    if (!weddingId) return;
+    await db.execute('UPDATE wedding_info SET updated_at = NOW() WHERE id = ?', [weddingId]);
+  }
+
   static async addMoments(weddingId, photoPaths, type = 'gallery') {
-    const query = 'INSERT INTO moments (wedding_id, photo_url, type) VALUES ?';
-    // Format: [[wedding_id, path1, type], [wedding_id, path2, type]]
-    const values = photoPaths.map(path => [weddingId, path, type]);
-    
-    const [result] = await db.query(query, [values]);
-    return result.affectedRows;
+    const connection = await db.getConnection();
+    try {
+      await connection.beginTransaction();
+      const inserted = [];
+      for (const photoPath of photoPaths) {
+        const [result] = await connection.execute(
+          'INSERT INTO moments (wedding_id, photo_url, type) VALUES (?, ?, ?)',
+          [weddingId, photoPath, type]
+        );
+        inserted.push({
+          id: result.insertId,
+          wedding_id: Number(weddingId),
+          photo_url: photoPath,
+          type
+        });
+      }
+      await connection.execute('UPDATE wedding_info SET updated_at = NOW() WHERE id = ?', [weddingId]);
+      await connection.commit();
+      return inserted;
+    } catch (error) {
+      await connection.rollback();
+      throw error;
+    } finally {
+      connection.release();
+    }
+  }
+
+  static async deleteMoment(weddingId, momentId) {
+    const [rows] = await db.execute(
+      'SELECT id, photo_url, type FROM moments WHERE id = ? AND wedding_id = ?',
+      [momentId, weddingId]
+    );
+    if (rows.length === 0) return null;
+
+    const [result] = await db.execute(
+      'DELETE FROM moments WHERE id = ? AND wedding_id = ?',
+      [momentId, weddingId]
+    );
+    if (result.affectedRows > 0) {
+      await this.touchUpdatedAt(weddingId);
+      return rows[0];
+    }
+    return null;
   }
 
   static async upsertBrideGroom(weddingId, type, data) {
@@ -140,6 +182,9 @@ class InvitationModel {
     }
 
     const [result] = await db.execute(query, queryParams);
+    if (result.affectedRows > 0) {
+      await this.touchUpdatedAt(weddingId);
+    }
     return result.affectedRows > 0;
   }
 
@@ -150,6 +195,7 @@ class InvitationModel {
       VALUES (?, ?, ?, ?, ?, ?)
     `;
     const [result] = await db.execute(query, [weddingId, title, story_date, description, photo_url, order_index]);
+    await this.touchUpdatedAt(weddingId);
     return result.insertId;
   }
 
@@ -164,22 +210,38 @@ class InvitationModel {
 
     const query = `UPDATE love_stories SET ${setClause} WHERE id = ?`;
     const [result] = await db.execute(query, queryParams);
+    if (result.affectedRows > 0) {
+      const [rows] = await db.execute('SELECT wedding_id FROM love_stories WHERE id = ?', [id]);
+      if (rows[0]?.wedding_id) await this.touchUpdatedAt(rows[0].wedding_id);
+    }
     return result.affectedRows > 0;
   }
 
   static async deleteLoveStory(id) {
+    const [rows] = await db.execute('SELECT wedding_id FROM love_stories WHERE id = ?', [id]);
     const query = 'DELETE FROM love_stories WHERE id = ?';
     const [result] = await db.execute(query, [id]);
+    if (result.affectedRows > 0 && rows[0]?.wedding_id) {
+      await this.touchUpdatedAt(rows[0].wedding_id);
+    }
     return result.affectedRows > 0;
   }
 
-  static async createDraft(userId, templateId, slug, groomName, brideName, akadDate, akadTime, hasResepsi, resepsiDate, resepsiTime) {
+  static async createDraft(userId, templateId, slug, groomName, brideName, akadDate, akadTime, hasResepsi, resepsiDate, resepsiTime, akadEndTime = null, resepsiEndTime = null, category = 'wedding') {
     const connection = await db.getConnection();
     try {
       await connection.beginTransaction();
 
+      const isAqiqah = category === 'aqiqah';
+      const isKhitan = category === 'khitan';
+      const isChildEvent = isAqiqah || isKhitan;
+
       // 1. Insert into wedding_info
-      const title = `The Wedding of ${groomName} & ${brideName}`;
+      const title = isAqiqah
+        ? `Tasyakuran Aqiqah ${groomName}`
+        : isKhitan
+          ? `Tasyakuran Khitanan ${groomName}`
+          : `The Wedding of ${groomName} & ${brideName}`;
       const queryWedding = `
         INSERT INTO wedding_info (user_id, template_id, slug, title, status)
         VALUES (?, ?, ?, ?, 'draft')
@@ -187,34 +249,47 @@ class InvitationModel {
       const [resultWedding] = await connection.execute(queryWedding, [userId, templateId, slug, title]);
       const weddingId = resultWedding.insertId;
 
-      // 2. Insert into bride_groom (groom)
-      const queryGroom = `
-        INSERT INTO bride_groom (wedding_id, type, full_name)
-        VALUES (?, 'groom', ?)
-      `;
-      await connection.execute(queryGroom, [weddingId, groomName]);
-
-      // 3. Insert into bride_groom (bride)
-      const queryBride = `
-        INSERT INTO bride_groom (wedding_id, type, full_name)
-        VALUES (?, 'bride', ?)
-      `;
-      await connection.execute(queryBride, [weddingId, brideName]);
-
-      // 4. Insert into event_schedule (Akad)
-      const queryAkad = `
-        INSERT INTO event_schedule (wedding_id, event_name, event_date, start_time)
-        VALUES (?, 'Akad Nikah', ?, ?)
-      `;
-      await connection.execute(queryAkad, [weddingId, akadDate, akadTime]);
-
-      // 5. Insert into event_schedule (Resepsi, if hasResepsi)
-      if (hasResepsi && resepsiDate && resepsiTime) {
-        const queryResepsi = `
-          INSERT INTO event_schedule (wedding_id, event_name, event_date, start_time)
-          VALUES (?, 'Resepsi', ?, ?)
+      // 2. Insert into bride_groom (groom / child)
+      if (isChildEvent) {
+        const queryChild = `
+          INSERT INTO bride_groom (wedding_id, type, full_name, nickname)
+          VALUES (?, 'groom', ?, ?)
         `;
-        await connection.execute(queryResepsi, [weddingId, resepsiDate, resepsiTime]);
+        await connection.execute(queryChild, [weddingId, groomName, brideName || groomName.split(' ')[0]]);
+      } else {
+        const queryGroom = `
+          INSERT INTO bride_groom (wedding_id, type, full_name)
+          VALUES (?, 'groom', ?)
+        `;
+        await connection.execute(queryGroom, [weddingId, groomName]);
+
+        // 3. Insert into bride_groom (bride - wedding only)
+        const queryBride = `
+          INSERT INTO bride_groom (wedding_id, type, full_name)
+          VALUES (?, 'bride', ?)
+        `;
+        await connection.execute(queryBride, [weddingId, brideName]);
+      }
+
+      // 4. Insert into event_schedule (Primary event)
+      const mainEventName = isAqiqah
+        ? 'Tasyakuran & Aqiqah'
+        : isKhitan
+          ? 'Tasyakuran Khitanan'
+          : 'Akad Nikah';
+      const queryAkad = `
+        INSERT INTO event_schedule (wedding_id, event_name, event_date, start_time, end_time)
+        VALUES (?, ?, ?, ?, ?)
+      `;
+      await connection.execute(queryAkad, [weddingId, mainEventName, akadDate, akadTime, akadEndTime || null]);
+
+      // 5. Insert into event_schedule (Resepsi, wedding only if hasResepsi)
+      if (!isChildEvent && hasResepsi && resepsiDate && resepsiTime) {
+        const queryResepsi = `
+          INSERT INTO event_schedule (wedding_id, event_name, event_date, start_time, end_time)
+          VALUES (?, 'Resepsi', ?, ?, ?)
+        `;
+        await connection.execute(queryResepsi, [weddingId, resepsiDate, resepsiTime, resepsiEndTime || null]);
       }
 
       await connection.commit();
@@ -232,7 +307,7 @@ class InvitationModel {
     try {
       await connection.beginTransaction();
       for (const schedule of schedules) {
-        const { event_name, event_address, google_map_link, event_date, start_time } = schedule;
+        const { event_name, event_address, google_map_link, event_date, start_time, end_time } = schedule;
         const [existing] = await connection.execute(
           'SELECT id FROM event_schedule WHERE wedding_id = ? AND event_name = ?',
           [weddingId, event_name]
@@ -240,18 +315,19 @@ class InvitationModel {
         if (existing.length > 0) {
           await connection.execute(
             `UPDATE event_schedule 
-             SET event_address = ?, google_map_link = ?, event_date = ?, start_time = ?
+             SET event_address = ?, google_map_link = ?, event_date = ?, start_time = ?, end_time = ?
              WHERE wedding_id = ? AND event_name = ?`,
-            [event_address || null, google_map_link || null, event_date || null, start_time || null, weddingId, event_name]
+            [event_address || null, google_map_link || null, event_date || null, start_time || null, end_time || null, weddingId, event_name]
           );
         } else {
           await connection.execute(
-            `INSERT INTO event_schedule (wedding_id, event_name, event_address, google_map_link, event_date, start_time)
-             VALUES (?, ?, ?, ?, ?, ?)`,
-            [weddingId, event_name, event_address || null, google_map_link || null, event_date || null, start_time || null]
+            `INSERT INTO event_schedule (wedding_id, event_name, event_address, google_map_link, event_date, start_time, end_time)
+             VALUES (?, ?, ?, ?, ?, ?, ?)`,
+            [weddingId, event_name, event_address || null, google_map_link || null, event_date || null, start_time || null, end_time || null]
           );
         }
       }
+      await connection.execute('UPDATE wedding_info SET updated_at = NOW() WHERE id = ?', [weddingId]);
       await connection.commit();
       return true;
     } catch (error) {
@@ -265,19 +341,22 @@ class InvitationModel {
   static async upsertQuotes(weddingId, data) {
     const { content, source } = data;
     const [existing] = await db.execute('SELECT id FROM quotes WHERE wedding_id = ?', [weddingId]);
+    let ok = false;
     if (existing.length > 0) {
       const [res] = await db.execute(
         'UPDATE quotes SET content = ?, source = ? WHERE wedding_id = ?',
         [content, source || null, weddingId]
       );
-      return res.affectedRows > 0;
+      ok = res.affectedRows > 0;
     } else {
       const [res] = await db.execute(
         'INSERT INTO quotes (wedding_id, content, source) VALUES (?, ?, ?)',
         [weddingId, content, source || null]
       );
-      return res.insertId > 0;
+      ok = res.insertId > 0;
     }
+    if (ok) await this.touchUpdatedAt(weddingId);
+    return ok;
   }
 
   static async upsertBlessings(weddingId, blessings) {
@@ -302,6 +381,7 @@ class InvitationModel {
           );
         }
       }
+      await connection.execute('UPDATE wedding_info SET updated_at = NOW() WHERE id = ?', [weddingId]);
       await connection.commit();
       return true;
     } catch (error) {
@@ -315,19 +395,22 @@ class InvitationModel {
   static async upsertMusic(weddingId, data) {
     const { title, artist, url, autoplay = true } = data;
     const [existing] = await db.execute('SELECT id FROM music WHERE wedding_id = ?', [weddingId]);
+    let ok = false;
     if (existing.length > 0) {
       const [res] = await db.execute(
         'UPDATE music SET title = ?, artist = ?, url = ?, autoplay = ? WHERE wedding_id = ?',
         [title || null, artist || null, url || null, autoplay ? 1 : 0, weddingId]
       );
-      return res.affectedRows > 0;
+      ok = res.affectedRows > 0;
     } else {
       const [res] = await db.execute(
         'INSERT INTO music (wedding_id, title, artist, url, autoplay) VALUES (?, ?, ?, ?, ?)',
         [weddingId, title || null, artist || null, url || null, autoplay ? 1 : 0]
       );
-      return res.insertId > 0;
+      ok = res.insertId > 0;
     }
+    await this.touchUpdatedAt(weddingId);
+    return ok;
   }
 
   static async upsertGifts(weddingId, giftData) {
@@ -364,8 +447,70 @@ class InvitationModel {
         );
       }
       
+      await connection.execute('UPDATE wedding_info SET updated_at = NOW() WHERE id = ?', [weddingId]);
       await connection.commit();
       return true;
+    } catch (error) {
+      await connection.rollback();
+      throw error;
+    } finally {
+      connection.release();
+    }
+  }
+
+  static async deleteDraft(weddingId) {
+    const connection = await db.getConnection();
+    try {
+      await connection.beginTransaction();
+
+      // Collect uploaded media URLs before deleting child records
+      const [bgRows] = await connection.execute('SELECT photo_url FROM bride_groom WHERE wedding_id = ?', [weddingId]);
+      const [momentRows] = await connection.execute('SELECT photo_url FROM moments WHERE wedding_id = ?', [weddingId]);
+      const [storyRows] = await connection.execute('SELECT photo_url FROM love_stories WHERE wedding_id = ?', [weddingId]);
+      const [musicRows] = await connection.execute('SELECT url FROM music WHERE wedding_id = ?', [weddingId]);
+      const [selfieRows] = await connection.execute('SELECT photo_selfie_url FROM guest_attendance WHERE wedding_id = ?', [weddingId]);
+
+      const filesToCleanup = {
+        profiles: bgRows.map(r => r.photo_url).filter(Boolean),
+        moments: momentRows.map(r => r.photo_url).filter(Boolean),
+        stories: storyRows.map(r => r.photo_url).filter(Boolean),
+        music: musicRows.map(r => r.url).filter(Boolean),
+        selfies: selfieRows.map(r => r.photo_selfie_url).filter(Boolean),
+      };
+
+      // Delete bank accounts linked to gift_info of this wedding
+      const [giftRows] = await connection.execute('SELECT id FROM gift_info WHERE wedding_id = ?', [weddingId]);
+      if (giftRows.length > 0) {
+        const giftIds = giftRows.map(g => g.id);
+        const placeholders = giftIds.map(() => '?').join(', ');
+        await connection.execute(`DELETE FROM bank_account WHERE gift_id IN (${placeholders})`, giftIds);
+      }
+
+      // Delete all related child tables
+      await connection.execute('DELETE FROM gift_info WHERE wedding_id = ?', [weddingId]);
+      await connection.execute('DELETE FROM bride_groom WHERE wedding_id = ?', [weddingId]);
+      await connection.execute('DELETE FROM quotes WHERE wedding_id = ?', [weddingId]);
+      await connection.execute('DELETE FROM blessings WHERE wedding_id = ?', [weddingId]);
+      await connection.execute('DELETE FROM event_schedule WHERE wedding_id = ?', [weddingId]);
+      await connection.execute('DELETE FROM moments WHERE wedding_id = ?', [weddingId]);
+      await connection.execute('DELETE FROM music WHERE wedding_id = ?', [weddingId]);
+      await connection.execute('DELETE FROM love_stories WHERE wedding_id = ?', [weddingId]);
+      await connection.execute('DELETE FROM guests WHERE wedding_id = ?', [weddingId]);
+      await connection.execute('DELETE FROM guest_attendance WHERE wedding_id = ?', [weddingId]);
+
+      // Delete main wedding_info row ONLY if status is still draft
+      const [res] = await connection.execute(
+        `DELETE FROM wedding_info WHERE id = ? AND status = 'draft'`,
+        [weddingId]
+      );
+
+      if (res.affectedRows === 0) {
+        await connection.rollback();
+        return { deleted: false, filesToCleanup: null };
+      }
+
+      await connection.commit();
+      return { deleted: true, filesToCleanup };
     } catch (error) {
       await connection.rollback();
       throw error;

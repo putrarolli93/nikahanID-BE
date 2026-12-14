@@ -1,6 +1,83 @@
+const fs = require('fs');
+const path = require('path');
 const InvitationModel = require('../models/InvitationModel');
 const TemplateModel = require('../models/TemplateModel');
 const { successResponse, errorResponse } = require('../utils/responseHelper');
+
+const UPLOADS_ROOT = path.resolve(__dirname, '../../uploads');
+
+async function deleteCustomMusicFile(musicUrl, db) {
+  if (!musicUrl || typeof musicUrl !== 'string') return;
+
+  const cleanUrl = musicUrl.replace(/^https?:\/\/[^/]+/, '');
+  const isCustomFolder = cleanUrl.startsWith('/uploads/custom_music/');
+  const isLegacyMusicFolder = cleanUrl.startsWith('/uploads/music/');
+  if (!isCustomFolder && !isLegacyMusicFolder) return;
+
+  try {
+    // Never delete if it belongs to default_music
+    const [defaultRows] = await db.execute('SELECT id FROM default_music WHERE url = ? LIMIT 1', [cleanUrl]);
+    if (defaultRows.length > 0) return;
+
+    // Never delete if still referenced by any invitation
+    const [usedRows] = await db.execute('SELECT id FROM music WHERE url = ? LIMIT 1', [cleanUrl]);
+    if (usedRows.length > 0) return;
+
+    const relativeToUploads = cleanUrl.replace(/^\/uploads\//, '');
+    const resolvedPath = path.resolve(UPLOADS_ROOT, relativeToUploads);
+    if (!resolvedPath.startsWith(UPLOADS_ROOT + path.sep)) return;
+
+    if (fs.existsSync(resolvedPath)) {
+      fs.unlinkSync(resolvedPath);
+    }
+  } catch (err) {
+    console.error('Failed to delete old custom music file:', err.message);
+  }
+}
+
+const MAX_GALLERY_PHOTOS = 8;
+
+async function deleteMomentFile(photoUrl, db) {
+  if (!photoUrl || typeof photoUrl !== 'string') return;
+  const cleanUrl = photoUrl.replace(/^https?:\/\/[^/]+/, '');
+  if (!cleanUrl.startsWith('/uploads/moments/')) return;
+
+  try {
+    const [usedRows] = await db.execute('SELECT id FROM moments WHERE photo_url = ? LIMIT 1', [cleanUrl]);
+    if (usedRows.length > 0) return;
+
+    const relativeToUploads = cleanUrl.replace(/^\/uploads\//, '');
+    const resolvedPath = path.resolve(UPLOADS_ROOT, relativeToUploads);
+    if (!resolvedPath.startsWith(UPLOADS_ROOT + path.sep)) return;
+
+    if (fs.existsSync(resolvedPath)) {
+      fs.unlinkSync(resolvedPath);
+    }
+  } catch (err) {
+    console.error('Failed to delete moment file:', err.message);
+  }
+}
+
+async function deleteStoryFile(photoUrl, db) {
+  if (!photoUrl || typeof photoUrl !== 'string') return;
+  const cleanUrl = photoUrl.replace(/^https?:\/\/[^/]+/, '');
+  if (!cleanUrl.startsWith('/uploads/stories/')) return;
+
+  try {
+    const [usedRows] = await db.execute('SELECT id FROM love_stories WHERE photo_url = ? LIMIT 1', [cleanUrl]);
+    if (usedRows.length > 0) return;
+
+    const relativeToUploads = cleanUrl.replace(/^\/uploads\//, '');
+    const resolvedPath = path.resolve(UPLOADS_ROOT, relativeToUploads);
+    if (!resolvedPath.startsWith(UPLOADS_ROOT + path.sep)) return;
+
+    if (fs.existsSync(resolvedPath)) {
+      fs.unlinkSync(resolvedPath);
+    }
+  } catch (err) {
+    console.error('Failed to delete story file:', err.message);
+  }
+}
 
 class InvitationController {
   // Check slug availability
@@ -26,9 +103,30 @@ class InvitationController {
   async createDraft(req, res, next) {
     try {
       const userId = req.user.id;
-      const { templateSlug, slug: requestedSlug, groomName, brideName, akadDate, akadTime, hasResepsi, resepsiDate, resepsiTime } = req.body;
+      const {
+        templateSlug,
+        category,
+        slug: requestedSlug,
+        groomName,
+        brideName,
+        akadDate,
+        akadTime,
+        akadEndTime,
+        hasResepsi,
+        resepsiDate,
+        resepsiTime,
+        resepsiEndTime
+      } = req.body;
 
-      if (!templateSlug || !groomName || !brideName || !akadDate || !akadTime || !requestedSlug) {
+      const isAqiqah = category === 'aqiqah' || templateSlug?.includes('aqiqah');
+      const isKhitan = category === 'khitan' || templateSlug?.includes('khitan');
+      const isChildEvent = isAqiqah || isKhitan;
+      const resolvedCategory = isAqiqah ? 'aqiqah' : isKhitan ? 'khitan' : 'wedding';
+      const effectiveBrideName = isChildEvent
+        ? (brideName && brideName.trim() ? brideName.trim() : (groomName ? groomName.trim().split(' ')[0] : ''))
+        : brideName;
+
+      if (!templateSlug || !groomName || (!isChildEvent && !effectiveBrideName) || !akadDate || !akadTime || !requestedSlug) {
         return errorResponse(res, 'Semua data wajib termasuk URL harus diisi.', 400);
       }
 
@@ -45,7 +143,19 @@ class InvitationController {
       let slug = requestedSlug;
 
       const result = await InvitationModel.createDraft(
-        userId, templateId, slug, groomName, brideName, akadDate, akadTime, hasResepsi, resepsiDate, resepsiTime
+        userId,
+        templateId,
+        slug,
+        groomName,
+        effectiveBrideName,
+        akadDate,
+        akadTime,
+        isChildEvent ? false : hasResepsi,
+        resepsiDate,
+        resepsiTime,
+        akadEndTime || null,
+        resepsiEndTime || null,
+        resolvedCategory
       );
 
       successResponse(res, {
@@ -118,13 +228,66 @@ class InvitationController {
   }
 
   async updateMusic(req, res, next) {
+    const db = require('../config/database');
+    const cleanupUploadedFile = () => {
+      if (req.file && req.file.path && fs.existsSync(req.file.path)) {
+        try {
+          fs.unlinkSync(req.file.path);
+        } catch (e) {
+          console.error('Failed to cleanup uploaded music file:', e.message);
+        }
+      }
+    };
+
     try {
       const { weddingId } = req.params;
-      const { title, artist, url, autoplay } = req.body;
+
+      // Verify invitation exists & ownership
+      const [weddings] = await db.execute('SELECT id, user_id FROM wedding_info WHERE id = ?', [weddingId]);
+      if (weddings.length === 0) {
+        cleanupUploadedFile();
+        return errorResponse(res, 'Undangan tidak ditemukan', 404);
+      }
+      if (weddings[0].user_id !== req.user.id && req.user.role !== 'admin') {
+        cleanupUploadedFile();
+        return errorResponse(res, 'Akses tidak sah', 403);
+      }
+
+      // Fetch previous music URL from DB before overwriting
+      const [existingMusic] = await db.execute('SELECT url FROM music WHERE wedding_id = ?', [weddingId]);
+      const previousDbUrl = existingMusic[0]?.url || null;
+
+      let title;
+      let artist;
+      let url;
+      let autoplay;
+
+      if (req.file) {
+        url = `/uploads/custom_music/${req.file.filename}`;
+        const originalTitle = path.basename(req.file.originalname, path.extname(req.file.originalname));
+        title = (req.body.title && req.body.title.trim()) || originalTitle;
+        artist = (req.body.artist && req.body.artist.trim()) || 'Custom Audio';
+        autoplay = req.body.autoplay === 'false' || req.body.autoplay === false ? false : true;
+      } else {
+        url = req.body.url || null;
+        title = url ? (req.body.title || null) : null;
+        artist = url ? (req.body.artist || null) : null;
+        autoplay = url ? (req.body.autoplay === 'false' || req.body.autoplay === false ? false : true) : false;
+      }
 
       await InvitationModel.upsertMusic(weddingId, { title, artist, url, autoplay });
-      successResponse(res, { message: 'Musik latar berhasil diperbarui' });
+
+      // Delete previously uploaded custom MP3 file if replaced, switched to default, or cleared
+      if (previousDbUrl && previousDbUrl !== url) {
+        await deleteCustomMusicFile(previousDbUrl, db);
+      }
+
+      successResponse(res, {
+        message: 'Musik latar berhasil diperbarui',
+        data: { title, artist, url, autoplay }
+      });
     } catch (error) {
+      cleanupUploadedFile();
       next(error);
     }
   }
@@ -275,41 +438,216 @@ class InvitationController {
   }
 
   async uploadMoments(req, res, next) {
+    const db = require('../config/database');
+    const cleanupUploadedFiles = () => {
+      if (Array.isArray(req.files)) {
+        for (const file of req.files) {
+          if (file?.path && fs.existsSync(file.path)) {
+            try { fs.unlinkSync(file.path); } catch (e) {}
+          }
+        }
+      }
+    };
+
     try {
       const { weddingId } = req.params;
-      const { type = 'gallery' } = req.body; // Mengambil type dari body (slider atau gallery)
+      const { type = 'gallery' } = req.body;
 
       if (!req.files || req.files.length === 0) {
         return errorResponse(res, 'Tidak ada file yang diunggah', 400);
       }
 
-      // Ambil path file yang tersimpan
+      // Verify ownership
+      const [weddings] = await db.execute('SELECT id, user_id FROM wedding_info WHERE id = ?', [weddingId]);
+      if (weddings.length === 0) {
+        cleanupUploadedFiles();
+        return errorResponse(res, 'Undangan tidak ditemukan', 404);
+      }
+      if (req.user && weddings[0].user_id !== req.user.id && req.user.role !== 'admin') {
+        cleanupUploadedFiles();
+        return errorResponse(res, 'Akses tidak sah', 403);
+      }
+
+      // Enforce maximum 8 gallery photos per invitation
+      const [countRows] = await db.execute('SELECT COUNT(*) as total FROM moments WHERE wedding_id = ?', [weddingId]);
+      const currentTotal = Number(countRows[0]?.total || 0);
+      if (currentTotal + req.files.length > MAX_GALLERY_PHOTOS) {
+        cleanupUploadedFiles();
+        const remaining = Math.max(0, MAX_GALLERY_PHOTOS - currentTotal);
+        return errorResponse(
+          res,
+          remaining === 0
+            ? `Maksimal ${MAX_GALLERY_PHOTOS} foto galeri sudah tercapai.`
+            : `Maksimal ${MAX_GALLERY_PHOTOS} foto galeri per undangan (tersisa ${remaining} slot).`,
+          400
+        );
+      }
+
       const photoPaths = req.files.map(file => `/uploads/moments/${file.filename}`);
+      const insertedMoments = await InvitationModel.addMoments(weddingId, photoPaths, type);
 
-      await InvitationModel.addMoments(weddingId, photoPaths, type);
+      successResponse(res, {
+        message: `Foto berhasil ditambahkan ke ${type}`,
+        data: photoPaths,
+        moments: insertedMoments
+      }, 201);
+    } catch (error) {
+      cleanupUploadedFiles();
+      next(error);
+    }
+  }
 
-      successResponse(res, { message: `Foto berhasil ditambahkan ke ${type}`, data: photoPaths }, 201);
+  async deleteMoment(req, res, next) {
+    try {
+      const { weddingId, momentId } = req.params;
+      const db = require('../config/database');
+
+      const [weddings] = await db.execute('SELECT id, user_id FROM wedding_info WHERE id = ?', [weddingId]);
+      if (weddings.length === 0) {
+        return errorResponse(res, 'Undangan tidak ditemukan', 404);
+      }
+      if (weddings[0].user_id !== req.user.id && req.user.role !== 'admin') {
+        return errorResponse(res, 'Akses tidak sah', 403);
+      }
+
+      const deleted = await InvitationModel.deleteMoment(weddingId, momentId);
+      if (!deleted) {
+        return errorResponse(res, 'Foto tidak ditemukan', 404);
+      }
+
+      await deleteMomentFile(deleted.photo_url, db);
+
+      successResponse(res, {
+        message: 'Foto galeri berhasil dihapus',
+        data: deleted
+      });
     } catch (error) {
       next(error);
     }
   }
 
   async upsertBrideGroom(req, res, next) {
+    const db = require('../config/database');
+    const cleanupUploadedFile = () => {
+      if (req.file && req.file.path && fs.existsSync(req.file.path)) {
+        try { fs.unlinkSync(req.file.path); } catch (e) {}
+      }
+    };
+
     try {
       const { weddingId, type } = req.params;
       const data = { ...req.body };
 
+      // Fetch previous photo_url before updating
+      const [existingRows] = await db.execute(
+        'SELECT photo_url FROM bride_groom WHERE wedding_id = ? AND type = ?',
+        [weddingId, type]
+      );
+      const previousPhotoUrl = existingRows[0]?.photo_url || null;
+
       // Jika ada file foto yang diunggah, tambahkan path-nya ke data
       if (req.file) {
         data.photo_url = `/uploads/profiles/${req.file.filename}`;
+      } else if (data.photo_url === '') {
+        data.photo_url = null;
       }
 
       const result = await InvitationModel.upsertBrideGroom(weddingId, type, data);
       if (!result) {
+        cleanupUploadedFile();
         return errorResponse(res, 'Tidak ada data untuk disimpan atau diperbarui', 400);
       }
 
+      // Clean up previous custom profile photo if replaced or removed
+      if (
+        previousPhotoUrl &&
+        data.photo_url !== undefined &&
+        previousPhotoUrl !== data.photo_url
+      ) {
+        const cleanPrev = previousPhotoUrl.replace(/^https?:\/\/[^/]+/, '');
+        if (cleanPrev.startsWith('/uploads/profiles/')) {
+          try {
+            const [used] = await db.execute('SELECT id FROM bride_groom WHERE photo_url = ? LIMIT 1', [cleanPrev]);
+            if (used.length === 0) {
+              const rel = cleanPrev.replace(/^\/uploads\//, '');
+              const resolved = path.resolve(UPLOADS_ROOT, rel);
+              if (resolved.startsWith(UPLOADS_ROOT + path.sep) && fs.existsSync(resolved)) {
+                fs.unlinkSync(resolved);
+              }
+            }
+          } catch (err) {
+            console.error('Failed to delete old profile photo:', err.message);
+          }
+        }
+      }
+
       successResponse(res, { message: `Data mempelai ${type} berhasil disimpan/diperbarui`, data });
+    } catch (error) {
+      cleanupUploadedFile();
+      next(error);
+    }
+  }
+
+  async uploadStoryPhoto(req, res, next) {
+    const db = require('../config/database');
+    const cleanupUploadedFile = () => {
+      if (req.file && req.file.path && fs.existsSync(req.file.path)) {
+        try { fs.unlinkSync(req.file.path); } catch (e) {}
+      }
+    };
+
+    try {
+      const { weddingId } = req.params;
+      if (!req.file) {
+        return errorResponse(res, 'File foto cerita harus diunggah.', 400);
+      }
+
+      const [weddings] = await db.execute('SELECT id, user_id FROM wedding_info WHERE id = ?', [weddingId]);
+      if (weddings.length === 0) {
+        cleanupUploadedFile();
+        return errorResponse(res, 'Undangan tidak ditemukan', 404);
+      }
+      if (weddings[0].user_id !== req.user.id && req.user.role !== 'admin') {
+        cleanupUploadedFile();
+        return errorResponse(res, 'Akses tidak sah', 403);
+      }
+
+      const photoUrl = `/uploads/stories/${req.file.filename}`;
+
+      // Clean up any previous unused temp story photo if passed
+      if (req.body.previous_url && req.body.previous_url !== photoUrl) {
+        await deleteStoryFile(req.body.previous_url, db);
+      }
+
+      successResponse(res, {
+        message: 'Foto cerita berhasil diunggah',
+        data: { photo_url: photoUrl }
+      }, 201);
+    } catch (error) {
+      cleanupUploadedFile();
+      next(error);
+    }
+  }
+
+  async deleteStoryPhoto(req, res, next) {
+    try {
+      const { weddingId } = req.params;
+      const { photo_url } = req.body || {};
+      const db = require('../config/database');
+
+      const [weddings] = await db.execute('SELECT id, user_id FROM wedding_info WHERE id = ?', [weddingId]);
+      if (weddings.length === 0) {
+        return errorResponse(res, 'Undangan tidak ditemukan', 404);
+      }
+      if (weddings[0].user_id !== req.user.id && req.user.role !== 'admin') {
+        return errorResponse(res, 'Akses tidak sah', 403);
+      }
+
+      if (photo_url) {
+        await deleteStoryFile(photo_url, db);
+      }
+
+      successResponse(res, { message: 'Foto cerita berhasil dihapus' });
     } catch (error) {
       next(error);
     }
@@ -318,7 +656,7 @@ class InvitationController {
   async addLoveStory(req, res, next) {
     try {
       const { weddingId } = req.params;
-      const { title, story_date, description, order_index } = req.body;
+      const { title, story_date, description, order_index, photo_url } = req.body;
 
       if (!title || !description) {
         return errorResponse(res, 'Judul (title) dan keterangan (description) harus diisi', 400);
@@ -326,10 +664,10 @@ class InvitationController {
 
       const data = {
         title,
-        story_date,
+        story_date: story_date || '',
         description,
         order_index: order_index ? parseInt(order_index) : 0,
-        photo_url: req.file ? `/uploads/stories/${req.file.filename}` : null
+        photo_url: req.file ? `/uploads/stories/${req.file.filename}` : (photo_url || null)
       };
 
       const insertId = await InvitationModel.addLoveStory(weddingId, data);
@@ -346,7 +684,14 @@ class InvitationController {
   async updateLoveStory(req, res, next) {
     try {
       const { id } = req.params;
-      const { title, story_date, description, order_index } = req.body;
+      const { title, story_date, description, order_index, photo_url } = req.body;
+      const db = require('../config/database');
+
+      const [existingRows] = await db.execute('SELECT id, photo_url FROM love_stories WHERE id = ?', [id]);
+      if (existingRows.length === 0) {
+        return errorResponse(res, 'Cerita tidak ditemukan', 404);
+      }
+      const previousPhotoUrl = existingRows[0].photo_url || null;
 
       const data = {};
       if (title !== undefined) data.title = title;
@@ -355,6 +700,8 @@ class InvitationController {
       if (order_index !== undefined) data.order_index = parseInt(order_index);
       if (req.file) {
         data.photo_url = `/uploads/stories/${req.file.filename}`;
+      } else if (photo_url !== undefined) {
+        data.photo_url = photo_url || null;
       }
 
       const result = await InvitationModel.updateLoveStory(id, data);
@@ -362,7 +709,14 @@ class InvitationController {
         return errorResponse(res, 'Cerita tidak ditemukan atau tidak ada data yang diperbarui', 404);
       }
 
-      successResponse(res, { message: 'Cerita perjalanan cinta berhasil diperbarui', data });
+      if (previousPhotoUrl && data.photo_url !== undefined && previousPhotoUrl !== data.photo_url) {
+        await deleteStoryFile(previousPhotoUrl, db);
+      }
+
+      successResponse(res, {
+        message: 'Cerita perjalanan cinta berhasil diperbarui',
+        data: { id: Number(id), ...data }
+      });
     } catch (error) {
       next(error);
     }
@@ -451,10 +805,18 @@ class InvitationController {
   async deleteLoveStory(req, res, next) {
     try {
       const { id } = req.params;
+      const db = require('../config/database');
+      const [existingRows] = await db.execute('SELECT photo_url FROM love_stories WHERE id = ?', [id]);
+      const oldPhotoUrl = existingRows[0]?.photo_url || null;
+
       const result = await InvitationModel.deleteLoveStory(id);
 
       if (!result) {
         return errorResponse(res, 'Cerita tidak ditemukan', 404);
+      }
+
+      if (oldPhotoUrl) {
+        await deleteStoryFile(oldPhotoUrl, db);
       }
 
       successResponse(res, { message: 'Cerita perjalanan cinta berhasil dihapus' });
@@ -576,16 +938,20 @@ class InvitationController {
         return errorResponse(res, 'File musik harus diunggah.', 400);
       }
 
-      const path = require('path');
-      const musicUrl = `/uploads/music/${req.file.filename}`;
+      const musicUrl = `/uploads/custom_music/${req.file.filename}`;
       const originalTitle = path.basename(req.file.originalname, path.extname(req.file.originalname));
       const title = req.body.title || originalTitle;
+
+      if (req.body.previous_url) {
+        const db = require('../config/database');
+        await deleteCustomMusicFile(req.body.previous_url, db);
+      }
 
       successResponse(res, {
         message: 'File musik berhasil diunggah',
         data: {
           title,
-          url: `http://localhost:5000${musicUrl}`
+          url: musicUrl
         }
       }, 201);
     } catch (error) {
@@ -670,6 +1036,77 @@ class InvitationController {
       } else {
         errorResponse(res, 'Komentar tidak ditemukan', 404);
       }
+    } catch (error) {
+      next(error);
+    }
+  }
+  async deleteDraft(req, res, next) {
+    try {
+      const { id } = req.params;
+      const db = require('../config/database');
+
+      const [weddings] = await db.execute(
+        'SELECT id, user_id, status FROM wedding_info WHERE id = ?',
+        [id]
+      );
+      if (weddings.length === 0) {
+        return errorResponse(res, 'Undangan tidak ditemukan', 404);
+      }
+
+      const wedding = weddings[0];
+      if (wedding.user_id !== req.user.id && req.user.role !== 'admin') {
+        return errorResponse(res, 'Akses tidak sah', 403);
+      }
+
+      if (wedding.status !== 'draft') {
+        return errorResponse(res, 'Hanya undangan berstatus draft yang dapat dihapus.', 400);
+      }
+
+      const { deleted, filesToCleanup } = await InvitationModel.deleteDraft(id);
+      if (!deleted) {
+        return errorResponse(res, 'Draft undangan tidak dapat dihapus.', 400);
+      }
+
+      // Safely clean up uploaded files belonging only to this deleted draft
+      if (filesToCleanup) {
+        const unlinkIfSafe = async (rawUrl, allowedPrefix, checkQuery) => {
+          if (!rawUrl || typeof rawUrl !== 'string') return;
+          const cleanUrl = rawUrl.replace(/^https?:\/\/[^/]+/, '');
+          if (!cleanUrl.startsWith(allowedPrefix)) return;
+          try {
+            if (checkQuery) {
+              const [used] = await db.execute(checkQuery, [cleanUrl]);
+              if (used.length > 0) return;
+            }
+            const relativeToUploads = cleanUrl.replace(/^\/uploads\//, '');
+            const resolvedPath = path.resolve(UPLOADS_ROOT, relativeToUploads);
+            if (!resolvedPath.startsWith(UPLOADS_ROOT + path.sep)) return;
+            if (fs.existsSync(resolvedPath)) {
+              fs.unlinkSync(resolvedPath);
+            }
+          } catch (err) {
+            console.error('Failed to cleanup draft asset:', err.message);
+          }
+        };
+
+        for (const p of filesToCleanup.profiles) {
+          await unlinkIfSafe(p, '/uploads/profiles/', 'SELECT id FROM bride_groom WHERE photo_url = ? LIMIT 1');
+        }
+        for (const m of filesToCleanup.moments) {
+          await deleteMomentFile(m, db);
+        }
+        for (const s of filesToCleanup.stories) {
+          await deleteStoryFile(s, db);
+        }
+        for (const mu of filesToCleanup.music) {
+          await deleteCustomMusicFile(mu, db);
+        }
+        for (const sf of filesToCleanup.selfies) {
+          await unlinkIfSafe(sf, '/uploads/selfies/', 'SELECT id FROM guest_attendance WHERE photo_selfie_url = ? LIMIT 1');
+        }
+      }
+
+      successResponse(res, { message: 'Draft undangan berhasil dihapus' });
     } catch (error) {
       next(error);
     }
