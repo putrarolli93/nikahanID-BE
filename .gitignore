@@ -3,3 +3,11 @@ node_modules/
 *.log
 dist/
 .DS_Store
+
+# User-uploaded files (local testing / runtime)
+uploads/moments/
+uploads/profiles/
+uploads/stories/
+uploads/custom_music/
+uploads/selfies/
+uploads/proofs/
