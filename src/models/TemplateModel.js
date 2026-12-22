@@ -1,109 +1,128 @@
-const db = require('../config/database');
+const { Op } = require('sequelize');
+const { sequelize, Template } = require('../database/models');
+
+const BASE_ATTRIBUTES = [
+  'id',
+  'name',
+  'slug',
+  'thumbnail_url',
+  'preview_url',
+  'preview_url_mobile',
+  'category',
+  'is_premium',
+  'is_active',
+  'description',
+  'price',
+  'features',
+  'is_guestbook_active',
+];
 
 class TemplateModel {
   static async getAll(filters = {}) {
-    let query = `
-      SELECT 
-        id, name, slug, thumbnail_url, preview_url, preview_url_mobile, 
-        category, is_premium, is_active, description, price, features,
-        is_guestbook_active,
-        CASE WHEN is_premium = 1 THEN 'Premium' ELSE 'Gratis' END as price_type
-      FROM templates 
-      WHERE is_active = 1
-    `;
-    
-    const queryParams = [];
-    
+    const where = { is_active: 1 };
+
     if (filters.category && filters.category !== 'Semua') {
-      query += ` AND category = ?`;
-      queryParams.push(filters.category);
+      where.category = filters.category;
     }
-    
+
     if (filters.is_premium !== undefined) {
-      query += ` AND is_premium = ?`;
-      queryParams.push(filters.is_premium);
+      where.is_premium = Number(filters.is_premium);
     }
-    
+
     if (filters.search) {
-      query += ` AND name LIKE ?`;
-      queryParams.push(`%${filters.search}%`);
+      where.name = { [Op.like]: `%${filters.search}%` };
     }
-    
-    query += ` ORDER BY is_premium ASC, id ASC`;
-    
-    const [rows] = await db.execute(query, queryParams);
-    return rows;
+
+    const rows = await Template.findAll({
+      where,
+      attributes: [
+        ...BASE_ATTRIBUTES,
+        [
+          sequelize.literal("CASE WHEN is_premium = 1 THEN 'Premium' ELSE 'Gratis' END"),
+          'price_type',
+        ],
+      ],
+      order: [
+        ['is_premium', 'ASC'],
+        ['id', 'ASC'],
+      ],
+    });
+
+    return rows.map((row) => row.get({ plain: true }));
   }
-  
+
   static async getById(id) {
-    const query = `
-      SELECT id, name, slug, thumbnail_url, preview_url, preview_url_mobile, category, is_premium, is_active, description, price, features, is_guestbook_active
-      FROM templates 
-      WHERE id = ? AND is_active = 1
-    `;
-    const [rows] = await db.execute(query, [id]);
-    return rows[0];
+    const row = await Template.findOne({
+      where: { id, is_active: 1 },
+      attributes: BASE_ATTRIBUTES,
+    });
+    return row ? row.get({ plain: true }) : undefined;
   }
-  
+
   static async getBySlug(slug) {
-    const query = `
-      SELECT id, name, slug, thumbnail_url, preview_url, preview_url_mobile, category, is_premium, is_active, description, price, features, is_guestbook_active
-      FROM templates 
-      WHERE slug = ? AND is_active = 1
-    `;
-    const [rows] = await db.execute(query, [slug]);
-    return rows[0];
+    const row = await Template.findOne({
+      where: { slug, is_active: 1 },
+      attributes: BASE_ATTRIBUTES,
+    });
+    return row ? row.get({ plain: true }) : undefined;
   }
-  
+
   static async getCategories() {
-    const query = `
-      SELECT DISTINCT category 
-      FROM templates 
-      WHERE is_active = 1
-      ORDER BY category
-    `;
-    const [rows] = await db.execute(query);
-    return rows.map(row => row.category);
+    const rows = await Template.findAll({
+      where: { is_active: 1 },
+      attributes: [[sequelize.fn('DISTINCT', sequelize.col('category')), 'category']],
+      order: [['category', 'ASC']],
+      raw: true,
+    });
+    return rows.map((row) => row.category);
   }
-  
+
   static async create(data) {
-    const query = `
-      INSERT INTO templates (name, slug, thumbnail_url, preview_url, preview_url_mobile, category, is_premium, is_active, description, price, features, is_guestbook_active)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `;
-    const [result] = await db.execute(query, [
-      data.name, data.slug, data.thumbnail_url, data.preview_url, data.preview_url_mobile,
-      data.category, data.is_premium || 0, data.is_active || 1,
-      data.description || null, data.price || 0,
-      data.features ? JSON.stringify(data.features) : null,
-      data.is_guestbook_active || 0
-    ]);
-    return result.insertId;
+    const created = await Template.create({
+      name: data.name,
+      slug: data.slug,
+      thumbnail_url: data.thumbnail_url || null,
+      preview_url: data.preview_url || null,
+      preview_url_mobile: data.preview_url_mobile || null,
+      category: data.category || 'wedding',
+      is_premium: data.is_premium || 0,
+      is_active: data.is_active !== undefined ? data.is_active : 1,
+      description: data.description || null,
+      price: data.price || 0,
+      features: data.features || null,
+      is_guestbook_active: data.is_guestbook_active || 0,
+    });
+    return created.id;
   }
-  
+
   static async update(id, data) {
-    const query = `
-      UPDATE templates 
-      SET name = ?, slug = ?, thumbnail_url = ?, preview_url = ?, preview_url_mobile = ?,
-          category = ?, is_premium = ?, is_active = ?,
-          description = ?, price = ?, features = ?, is_guestbook_active = ?
-      WHERE id = ?
-    `;
-    const [result] = await db.execute(query, [
-      data.name, data.slug, data.thumbnail_url, data.preview_url, data.preview_url_mobile,
-      data.category, data.is_premium, data.is_active,
-      data.description || null, data.price || 0,
-      data.features ? JSON.stringify(data.features) : null,
-      data.is_guestbook_active !== undefined ? data.is_guestbook_active : 0,
-      id
-    ]);
-    return result.affectedRows > 0;
+    const existing = await Template.findByPk(id, { attributes: ['id'] });
+    if (!existing) return false;
+
+    await Template.update(
+      {
+        name: data.name,
+        slug: data.slug,
+        thumbnail_url: data.thumbnail_url,
+        preview_url: data.preview_url,
+        preview_url_mobile: data.preview_url_mobile,
+        category: data.category,
+        is_premium: data.is_premium,
+        is_active: data.is_active,
+        description: data.description || null,
+        price: data.price || 0,
+        features: data.features || null,
+        is_guestbook_active:
+          data.is_guestbook_active !== undefined ? data.is_guestbook_active : 0,
+      },
+      { where: { id } }
+    );
+    return true;
   }
-  
+
   static async delete(id) {
-    const query = `DELETE FROM templates WHERE id = ?`;
-    const [result] = await db.execute(query, [id]);
-    return result.affectedRows > 0;
+    const deleted = await Template.destroy({ where: { id } });
+    return deleted > 0;
   }
 }
 

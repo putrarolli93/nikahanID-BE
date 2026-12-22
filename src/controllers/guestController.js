@@ -21,7 +21,7 @@ exports.getGuests = async (req, res, next) => {
 exports.addGuest = async (req, res, next) => {
   try {
     const { id: weddingId } = req.params;
-    const { name, phone_number } = req.body;
+    const { name, phone_number, group_name } = req.body;
 
     if (!name) {
       return res.status(400).json({ success: false, message: 'Nama tamu harus diisi' });
@@ -33,8 +33,24 @@ exports.addGuest = async (req, res, next) => {
       return res.status(403).json({ success: false, message: 'Unauthorized' });
     }
 
-    const { insertId, passcode } = await GuestModel.addGuest(weddingId, { name, phone_number });
-    res.status(201).json({ success: true, message: 'Tamu ditambahkan', data: { id: insertId, name, phone_number, passcode, is_sent: 0, is_checked_in: 0 } });
+    const { insertId, passcode } = await GuestModel.addGuest(weddingId, {
+      name,
+      phone_number,
+      group_name,
+    });
+    res.status(201).json({
+      success: true,
+      message: 'Tamu ditambahkan',
+      data: {
+        id: insertId,
+        name,
+        phone_number,
+        group_name: group_name || null,
+        passcode,
+        is_sent: 0,
+        is_checked_in: 0,
+      },
+    });
   } catch (error) {
     next(error);
   }

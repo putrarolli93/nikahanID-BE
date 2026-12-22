@@ -1,5 +1,5 @@
-const db = require('../config/database');
 const crypto = require('crypto');
+const { sequelize, Guest, WeddingInfo } = require('../database/models');
 
 class GuestModel {
   static generatePasscode() {
@@ -7,83 +7,113 @@ class GuestModel {
   }
 
   static async getByWeddingId(weddingId) {
-    const query = `
-      SELECT id, name, phone_number, passcode, is_checked_in, checked_in_at, is_sent, created_at, updated_at
-      FROM guests
-      WHERE wedding_id = ?
-      ORDER BY created_at DESC
-    `;
-    const [rows] = await db.execute(query, [weddingId]);
-    return rows;
+    return Guest.findAll({
+      where: { wedding_id: weddingId },
+      attributes: [
+        'id',
+        'name',
+        'phone_number',
+        'group_name',
+        'passcode',
+        'is_checked_in',
+        'checked_in_at',
+        'is_sent',
+        'created_at',
+        'updated_at',
+      ],
+      order: [['created_at', 'DESC']],
+      raw: true,
+    });
   }
 
   static async addGuest(weddingId, data) {
-    const { name, phone_number } = data;
-    
+    const { name, phone_number, group_name } = data;
+
     // Generate unique passcode
     let unique = false;
     let passcode = '';
     while (!unique) {
       passcode = this.generatePasscode();
-      const [exists] = await db.execute('SELECT id FROM guests WHERE passcode = ?', [passcode]);
-      if (exists.length === 0) unique = true;
+      const exists = await Guest.findOne({
+        where: { passcode },
+        attributes: ['id'],
+        raw: true,
+      });
+      if (!exists) unique = true;
     }
 
-    const query = `
-      INSERT INTO guests (wedding_id, name, phone_number, passcode, is_sent, is_checked_in)
-      VALUES (?, ?, ?, ?, 0, 0)
-    `;
-    const [result] = await db.execute(query, [weddingId, name, phone_number || null, passcode]);
-    return { insertId: result.insertId, passcode };
+    const created = await Guest.create({
+      wedding_id: weddingId,
+      name,
+      phone_number: phone_number || null,
+      group_name: group_name || null,
+      passcode,
+      is_sent: 0,
+      is_checked_in: 0,
+    });
+
+    return { insertId: created.id, passcode };
   }
 
   static async getByPasscode(passcode) {
-    const query = `
-      SELECT id, wedding_id, name, phone_number, passcode, is_checked_in, checked_in_at
-      FROM guests
-      WHERE passcode = ?
-    `;
-    const [rows] = await db.execute(query, [passcode]);
-    return rows[0] || null;
+    const row = await Guest.findOne({
+      where: { passcode },
+      attributes: [
+        'id',
+        'wedding_id',
+        'name',
+        'phone_number',
+        'group_name',
+        'passcode',
+        'is_checked_in',
+        'checked_in_at',
+      ],
+      raw: true,
+    });
+    return row || null;
   }
 
   static async checkIn(passcode) {
-    const query = `
-      UPDATE guests
-      SET is_checked_in = 1, checked_in_at = CURRENT_TIMESTAMP
-      WHERE passcode = ?
-    `;
-    const [result] = await db.execute(query, [passcode]);
-    return result.affectedRows > 0;
+    const [affected] = await Guest.update(
+      {
+        is_checked_in: 1,
+        checked_in_at: sequelize.fn('NOW'),
+      },
+      { where: { passcode } }
+    );
+    return affected > 0;
   }
 
   static async markAsSent(guestId, weddingId) {
-    const query = `
-      UPDATE guests
-      SET is_sent = 1
-      WHERE id = ? AND wedding_id = ?
-    `;
-    const [result] = await db.execute(query, [guestId, weddingId]);
-    return result.affectedRows > 0;
+    const existing = await Guest.findOne({
+      where: { id: guestId, wedding_id: weddingId },
+      attributes: ['id'],
+    });
+    if (!existing) return false;
+
+    await Guest.update(
+      { is_sent: 1 },
+      { where: { id: guestId, wedding_id: weddingId } }
+    );
+    return true;
   }
 
   static async deleteGuest(guestId, weddingId) {
-    const query = `
-      DELETE FROM guests
-      WHERE id = ? AND wedding_id = ?
-    `;
-    const [result] = await db.execute(query, [guestId, weddingId]);
-    return result.affectedRows > 0;
+    const deleted = await Guest.destroy({
+      where: { id: guestId, wedding_id: weddingId },
+    });
+    return deleted > 0;
   }
 
   static async updateCustomMessage(weddingId, customMessage) {
-    const query = `
-      UPDATE wedding_info
-      SET custom_wa_msg = ?
-      WHERE id = ?
-    `;
-    const [result] = await db.execute(query, [customMessage, weddingId]);
-    return result.affectedRows > 0;
+    const existing = await WeddingInfo.findByPk(weddingId, { attributes: ['id'] });
+    if (!existing) return false;
+
+    await WeddingInfo.update(
+      { custom_wa_msg: customMessage },
+      { where: { id: weddingId } }
+    );
+    return true;
   }
 }
 

@@ -112,18 +112,12 @@ class AuthController {
       }
 
       // Check current password
-      const user = await UserModel.findById(userId);
+      const user = await UserModel.findPasswordById(userId);
       if (!user) {
         return errorResponse(res, 'User tidak ditemukan', 404);
       }
 
-      const db = require('../config/database');
-      const [rows] = await db.execute('SELECT password FROM users WHERE id = ?', [userId]);
-      if (rows.length === 0) {
-        return errorResponse(res, 'User tidak ditemukan', 404);
-      }
-
-      const isMatch = await bcrypt.compare(currentPassword, rows[0].password);
+      const isMatch = await bcrypt.compare(currentPassword, user.password);
       if (!isMatch) {
         return errorResponse(res, 'Password lama salah', 400);
       }
@@ -133,7 +127,7 @@ class AuthController {
       const hashedPassword = await bcrypt.hash(newPassword, salt);
 
       // Update password
-      await db.execute('UPDATE users SET password = ? WHERE id = ?', [hashedPassword, userId]);
+      await UserModel.updatePassword(userId, hashedPassword);
 
       return successResponse(res, {
         message: 'Password berhasil diubah'

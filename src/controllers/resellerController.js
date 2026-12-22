@@ -1,4 +1,4 @@
-const db = require('../config/database');
+const { sequelize, User, Commission, Withdrawal } = require('../database/models');
 const { errorResponse, successResponse } = require('../utils/responseHelper');
 
 class ResellerController {
@@ -7,44 +7,55 @@ class ResellerController {
     try {
       const userId = req.user.id;
 
-      // Ambil profil user
-      const [users] = await db.execute(
-        'SELECT referral_code, commission_balance, bank_name, bank_account_number, bank_account_name FROM users WHERE id = ?',
-        [userId]
-      );
+      const profile = await User.findByPk(userId, {
+        attributes: [
+          'referral_code',
+          'commission_balance',
+          'bank_name',
+          'bank_account_number',
+          'bank_account_name',
+        ],
+        raw: true,
+      });
 
-      if (users.length === 0) {
+      if (!profile) {
         return errorResponse(res, 'User tidak ditemukan', 404);
       }
 
-      const profile = users[0];
+      const [commissions, withdrawals] = await Promise.all([
+        Commission.findAll({
+          where: { reseller_id: userId },
+          attributes: [
+            'id',
+            'wedding_title',
+            'template_price',
+            'amount',
+            'status',
+            'withdrawal_id',
+            'created_at',
+          ],
+          order: [['created_at', 'DESC']],
+          raw: true,
+        }),
+        Withdrawal.findAll({
+          where: { reseller_id: userId },
+          attributes: ['id', 'amount', 'status', 'proof_image', 'created_at'],
+          order: [['created_at', 'DESC']],
+          raw: true,
+        }),
+      ]);
 
-      // Ambil riwayat komisi
-      const [commissions] = await db.execute(
-        'SELECT id, wedding_title, template_price, amount, status, withdrawal_id, created_at FROM commissions WHERE reseller_id = ? ORDER BY created_at DESC',
-        [userId]
-      );
-
-      // Ambil riwayat penarikan beserta bukti transfer
-      const [withdrawals] = await db.execute(
-        'SELECT id, amount, status, proof_image, created_at FROM withdrawals WHERE reseller_id = ? ORDER BY created_at DESC',
-        [userId]
-      );
-
-      // Gabungkan komisi ke penarikannya
-      const groupedWithdrawals = withdrawals.map(w => {
-        return {
-          ...w,
-          commissions: commissions.filter(c => c.withdrawal_id === w.id)
-        };
-      });
+      const groupedWithdrawals = withdrawals.map((w) => ({
+        ...w,
+        commissions: commissions.filter((c) => c.withdrawal_id === w.id),
+      }));
 
       successResponse(res, {
         data: {
           profile,
           commissions,
-          withdrawals: groupedWithdrawals
-        }
+          withdrawals: groupedWithdrawals,
+        },
       });
     } catch (error) {
       next(error);
@@ -57,9 +68,11 @@ class ResellerController {
       const userId = req.user.id;
       const { bank_name, bank_account_number, bank_account_name, referral_code } = req.body;
 
-      // Ambil user saat ini untuk cek apakah sudah punya kode referral
-      const [currentUser] = await db.execute('SELECT referral_code FROM users WHERE id = ?', [userId]);
-      const currentCode = currentUser[0]?.referral_code;
+      const currentUser = await User.findByPk(userId, {
+        attributes: ['referral_code'],
+        raw: true,
+      });
+      const currentCode = currentUser?.referral_code;
 
       let finalReferralCode = currentCode;
 
@@ -69,20 +82,26 @@ class ResellerController {
           return errorResponse(res, 'Kode referral tidak boleh kosong', 400);
         }
 
-        // Cek apakah kode referral yang mau diset sudah dipakai orang lain
-        const [existing] = await db.execute('SELECT id FROM users WHERE referral_code = ?', [referral_code]);
-        if (existing.length > 0) {
+        const existing = await User.findOne({
+          where: { referral_code },
+          attributes: ['id'],
+          raw: true,
+        });
+        if (existing) {
           return errorResponse(res, 'Kode referral sudah digunakan, silakan pilih yang lain', 400);
         }
-        
+
         finalReferralCode = referral_code;
       }
 
-      await db.execute(
-        `UPDATE users 
-         SET bank_name = ?, bank_account_number = ?, bank_account_name = ?, referral_code = ? 
-         WHERE id = ?`,
-        [bank_name, bank_account_number, bank_account_name, finalReferralCode, userId]
+      await User.update(
+        {
+          bank_name,
+          bank_account_number,
+          bank_account_name,
+          referral_code: finalReferralCode,
+        },
+        { where: { id: userId } }
       );
 
       successResponse(res, { message: 'Profil reseller berhasil diperbarui' });
@@ -97,12 +116,19 @@ class ResellerController {
     try {
       const userId = req.user.id;
 
-      const [users] = await db.execute('SELECT commission_balance, bank_name, bank_account_number, bank_account_name FROM users WHERE id = ?', [userId]);
-      const user = users[0];
+      const user = await User.findByPk(userId, {
+        attributes: [
+          'commission_balance',
+          'bank_name',
+          'bank_account_number',
+          'bank_account_name',
+        ],
+        raw: true,
+      });
 
       if (!user) return errorResponse(res, 'User tidak ditemukan', 404);
 
-      if (user.commission_balance < 100000) {
+      if (parseFloat(user.commission_balance) < 100000) {
         return errorResponse(res, 'Saldo minimal penarikan adalah Rp 100.000', 400);
       }
 
@@ -112,54 +138,53 @@ class ResellerController {
 
       const amountToWithdraw = user.commission_balance;
 
-      // Mulai transaksi (karena ini operasi yang berurutan dan krusial)
-      const connection = await db.getConnection();
-      await connection.beginTransaction();
+      await sequelize.transaction(async (t) => {
+        await User.update(
+          { commission_balance: 0 },
+          { where: { id: userId }, transaction: t }
+        );
 
-      try {
-        // Kurangi saldo
-        await connection.execute('UPDATE users SET commission_balance = 0 WHERE id = ?', [userId]);
+        await Withdrawal.create(
+          {
+            reseller_id: userId,
+            amount: amountToWithdraw,
+            status: 'completed',
+          },
+          { transaction: t }
+        );
+      });
 
-        // Catat di tabel withdrawals
-        await connection.execute('INSERT INTO withdrawals (reseller_id, amount, status) VALUES (?, ?, ?)', [userId, amountToWithdraw, 'completed']);
-
-        await connection.commit();
-        connection.release();
-
-        successResponse(res, { message: 'Penarikan berhasil dicatat', amount: amountToWithdraw });
-      } catch (err) {
-        await connection.rollback();
-        connection.release();
-        throw err;
-      }
+      successResponse(res, { message: 'Penarikan berhasil dicatat', amount: amountToWithdraw });
     } catch (error) {
       next(error);
     }
   }
 
-  // Check promo code (Public endpoint, used during checkout)
+  // Check promo code (Protected endpoint, used during checkout)
   async checkPromo(req, res, next) {
     try {
       const { code } = req.params;
-      const userId = req.user.id; // Added because of authMiddleware
+      const userId = req.user.id;
 
       if (!code) return errorResponse(res, 'Kode promo wajib diisi', 400);
 
-      const [users] = await db.execute('SELECT id, name FROM users WHERE referral_code = ?', [code]);
-      
-      if (users.length === 0) {
+      const user = await User.findOne({
+        where: { referral_code: code },
+        attributes: ['id', 'name'],
+        raw: true,
+      });
+
+      if (!user) {
         return errorResponse(res, 'Kode promo tidak valid', 404);
       }
 
-      if (users[0].id === userId) {
+      if (user.id === userId) {
         return errorResponse(res, 'Anda tidak bisa menggunakan kode referral milik Anda sendiri', 400);
       }
 
-      // Jika ada diskon untuk klien, bisa dimasukkan ke response
-      // Di plan kita asumsikan harga tetap, tapi kita return success
-      successResponse(res, { 
-        message: 'Kode promo valid', 
-        data: { reseller_name: users[0].name } 
+      successResponse(res, {
+        message: 'Kode promo valid',
+        data: { reseller_name: user.name },
       });
     } catch (error) {
       next(error);
@@ -176,51 +201,47 @@ class ResellerController {
         return errorResponse(res, 'Bukti transfer (proof_image) wajib diunggah', 400);
       }
 
-      const [users] = await db.execute('SELECT commission_balance FROM users WHERE id = ?', [id]);
-      if (users.length === 0) {
+      const user = await User.findByPk(id, {
+        attributes: ['commission_balance'],
+        raw: true,
+      });
+      if (!user) {
         return errorResponse(res, 'Reseller tidak ditemukan', 404);
       }
 
-      const balance = parseFloat(users[0]?.commission_balance) || 0;
+      const balance = parseFloat(user.commission_balance) || 0;
 
-      const connection = await db.getConnection();
-      await connection.beginTransaction();
+      await sequelize.transaction(async (t) => {
+        await User.update(
+          { commission_balance: 0 },
+          { where: { id }, transaction: t }
+        );
 
-      try {
-        // Reset balance
-        await connection.execute('UPDATE users SET commission_balance = 0 WHERE id = ?', [id]);
-        
         let withdrawalId = null;
-        // Insert into withdrawals as a record
         if (balance > 0) {
-          const [result] = await connection.execute(
-            'INSERT INTO withdrawals (reseller_id, amount, status, proof_image) VALUES (?, ?, ?, ?)',
-            [id, balance, 'completed', proofImage]
+          const withdrawal = await Withdrawal.create(
+            {
+              reseller_id: id,
+              amount: balance,
+              status: 'completed',
+              proof_image: proofImage,
+            },
+            { transaction: t }
           );
-          withdrawalId = result.insertId;
+          withdrawalId = withdrawal.id;
         }
 
-        // Update commissions status to completed and group them by withdrawal_id
-        if (withdrawalId) {
-          await connection.execute(
-            "UPDATE commissions SET status = 'completed', withdrawal_id = ? WHERE reseller_id = ? AND status = 'ongoing'", 
-            [withdrawalId, id]
-          );
-        } else {
-          await connection.execute(
-            "UPDATE commissions SET status = 'completed' WHERE reseller_id = ? AND status = 'ongoing'", 
-            [id]
-          );
-        }
+        const updatePayload = withdrawalId
+          ? { status: 'completed', withdrawal_id: withdrawalId }
+          : { status: 'completed' };
 
-        await connection.commit();
-        successResponse(res, { message: 'Komisi berhasil di-reset, dibayarkan, dan dikelompokkan' });
-      } catch (error) {
-        await connection.rollback();
-        throw error;
-      } finally {
-        connection.release();
-      }
+        await Commission.update(updatePayload, {
+          where: { reseller_id: id, status: 'ongoing' },
+          transaction: t,
+        });
+      });
+
+      successResponse(res, { message: 'Komisi berhasil di-reset, dibayarkan, dan dikelompokkan' });
     } catch (error) {
       next(error);
     }
@@ -231,24 +252,32 @@ class ResellerController {
     try {
       const { id } = req.params; // reseller_id
 
-      const [users] = await db.execute(
-        'SELECT name, email, referral_code, commission_balance, bank_name, bank_account_number, bank_account_name FROM users WHERE id = ?',
-        [id]
-      );
+      const profile = await User.findByPk(id, {
+        attributes: [
+          'name',
+          'email',
+          'referral_code',
+          'commission_balance',
+          'bank_name',
+          'bank_account_number',
+          'bank_account_name',
+        ],
+        raw: true,
+      });
 
-      if (users.length === 0) {
+      if (!profile) {
         return errorResponse(res, 'Reseller tidak ditemukan', 404);
       }
 
-      const profile = users[0];
+      const commissions = await Commission.findAll({
+        where: { reseller_id: id },
+        attributes: ['id', 'wedding_title', 'template_price', 'amount', 'status', 'created_at'],
+        order: [['created_at', 'DESC']],
+        raw: true,
+      });
 
-      const [commissions] = await db.execute(
-        'SELECT id, wedding_title, template_price, amount, status, created_at FROM commissions WHERE reseller_id = ? ORDER BY created_at DESC',
-        [id]
-      );
-
-      const ongoing = commissions.filter(c => c.status === 'ongoing');
-      const completed = commissions.filter(c => c.status === 'completed');
+      const ongoing = commissions.filter((c) => c.status === 'ongoing');
+      const completed = commissions.filter((c) => c.status === 'completed');
 
       successResponse(res, {
         message: 'Detail Reseller berhasil diambil',
@@ -260,13 +289,13 @@ class ResellerController {
             commission_balance: parseFloat(profile.commission_balance) || 0,
             bank_name: profile.bank_name,
             bank_account_number: profile.bank_account_number,
-            bank_account_name: profile.bank_account_name
+            bank_account_name: profile.bank_account_name,
           },
           commissions: {
-            ongoing: ongoing,
-            completed: completed
-          }
-        }
+            ongoing,
+            completed,
+          },
+        },
       });
     } catch (error) {
       next(error);
