@@ -6,6 +6,7 @@ const path = require('path');
 
 const routes = require('./routes');
 const errorMiddleware = require('./middleware/errorMiddleware');
+const storageService = require('./services/storageService');
 
 const app = express();
 
@@ -18,7 +19,7 @@ app.use(cors());
 app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
 app.use(morgan('dev'));
-app.use('/uploads', express.static(path.join(__dirname, '../uploads')));
+app.use('/uploads', storageService.createUploadsMiddleware());
 
 app.use('/api', routes);
 

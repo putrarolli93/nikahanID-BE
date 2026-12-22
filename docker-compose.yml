@@ -24,16 +24,18 @@ services:
       - database
     ports:
       - "5000:5000"
+    env_file:
+      - .env
     environment:
       - NODE_ENV=production
       - PORT=5000
-      - DB_HOST=${DB_HOST:-database}
-      - DB_USER=root
+      - DB_HOST=database
+      - DB_USER=${DB_USER:-root}
       - DB_PASSWORD=${DB_PASSWORD:-5elamanya}
       - DB_NAME=${DB_NAME:-wedding_invitation}
       - DB_PORT=3306
-      - JWT_SECRET=your_super_secret_key_change_this
-      - JWT_EXPIRE=7d
+      - JWT_SECRET=${JWT_SECRET:-your_super_secret_key_change_this}
+      - JWT_EXPIRE=${JWT_EXPIRE:-7d}
     volumes:
       # Mount folder uploads agar file tidak hilang saat container direstart/rebuild
       - ./uploads:/app/uploads
